@@ -85,19 +85,31 @@ jobs:
         with:
           fetch-depth: 0
           submodules: recursive
+  
+      - name: Get git version
+        run: |
+          version=`git describe --tags --always | cut -d- -f1,2`
+          echo "FLYCAST_VERSION=$version" >> $GITHUB_ENV
+        shell: bash
 
       - name: Compile universal dependencies (macOS)
         run: |
-          for formula in ./shell/apple/libomp.rb ./shell/apple/libpng-flycast.rb; do
+          # Homebrew no longer installs a formula from a file path: the formulae go into a local tap.
+          brew tap-new --no-git local/flycast
+          tap_formula_dir="$(brew --repo local/flycast)/Formula"
+          for formula in ./shell/apple/libpng-flycast.rb; do
             libname=$(basename "$formula" .rb)
-            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_DEVELOPER=1 brew install --build-from-source --formula "$formula" || \
-            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_DEVELOPER=1 brew reinstall --build-from-source --formula "$formula"
-          
-            prefix=$(brew --prefix $libname)
+            cp "$formula" "$tap_formula_dir/"
+            # A homebrew/core keg of the same name would block the tap's one.
+            brew uninstall --ignore-dependencies --formula "$libname" 2>/dev/null || true
+            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_DEVELOPER=1 brew install --build-from-source --formula "local/flycast/$libname" || \
+            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_DEVELOPER=1 brew reinstall --build-from-source --formula "local/flycast/$libname"
+
+            prefix=$(brew --prefix "local/flycast/$libname")
             # Find and verify the static library
             libfile=$(find "$prefix/lib" -name "*.a" | head -n1)
             lipo -info "$libfile"
-          
+
             # Export prefix for subsequent CMake steps
             if [ -z "$CMAKE_PREFIX_PATH" ]; then
               CMAKE_PREFIX_PATH="$prefix"
@@ -152,23 +164,39 @@ jobs:
           dump_syms artifact/bin/flycast > symbols/flycast.sym 2>/dev/null
           strip artifact/bin/flycast
           shell/linux/make-appimage.sh . artifact/bin appimage
-          mv flycast-x86_64.AppImage artifact/bin
+          mv flycast-x86_64.AppImage artifact/bin/flycast-${FLYCAST_VERSION}-x86_64.AppImage
           rm artifact/bin/flycast
+          if [ "$GITHUB_EVENT_NAME" = 'push' ]; then
+            mkdir -p latest
+            branchName=`echo ${GITHUB_REF_NAME} | tr / -`
+            echo ${GITHUB_REF#refs/}-$GITHUB_SHA/flycast-${FLYCAST_VERSION}-x86_64.AppImage > "latest/latest-${branchName}-x86_64"
+          fi
         if: matrix.config.name == 'x86_64-pc-linux-gnu'
 
       - name: Package app (macos)
         run: |
           cd artifact/bin
           codesign --verify --deep --strict --all-architectures --verbose=4 Flycast.app
-          zip -rm flycast.app.zip Flycast.app
-          cp flycast.app.zip "../../${{ matrix.config.packagePath }}"
+          zip -rm flycast-${FLYCAST_VERSION}.app.zip Flycast.app
+          cp flycast-${FLYCAST_VERSION}.app.zip "../../${{ matrix.config.packagePath }}"
+          if [ "$GITHUB_EVENT_NAME" = 'push' ]; then
+            cd ../..
+            mkdir -p latest
+            branchName=`echo ${GITHUB_REF_NAME} | tr / -`
+            echo ${GITHUB_REF#refs/}-$GITHUB_SHA/flycast-${FLYCAST_VERSION}.app.zip > "latest/latest-${branchName}"
+          fi
         if: matrix.config.name == 'apple-darwin'
 
       - name: Package app (windows)
         run: |
-          powershell Compress-Archive artifact/bin/flycast.exe artifact/bin/flycast.zip 
+          powershell Compress-Archive artifact/bin/flycast.exe artifact/bin/flycast-${FLYCAST_VERSION}.zip 
           rm artifact/bin/flycast.exe
-          cp artifact/bin/flycast.zip "${{ matrix.config.packagePath }}"
+          cp artifact/bin/flycast-${FLYCAST_VERSION}.zip "${{ matrix.config.packagePath }}"
+          if [ "$GITHUB_EVENT_NAME" = 'push' ]; then
+            mkdir -p latest
+            branchName=`echo ${GITHUB_REF_NAME} | tr / -`
+            echo ${GITHUB_REF#refs/}-$GITHUB_SHA/flycast-${FLYCAST_VERSION}.zip > "latest/latest-${branchName}"
+          fi
         if: matrix.config.name == 'x86_64-w64-mingw32'
 
       - uses: actions/upload-artifact@v7
@@ -185,7 +213,9 @@ jobs:
           rclone_config: ${{ secrets.RCLONE_CONFIG }}
 
       - name: Upload to S3
-        run: rclone copy artifact/bin scaleway:flycast-builds/${{ matrix.config.destDir }}/${GITHUB_REF#refs/}-$GITHUB_SHA
+        run: |
+          rclone copy artifact/bin scaleway:flycast-builds/${{ matrix.config.destDir }}/${GITHUB_REF#refs/}-$GITHUB_SHA
+          rclone copy latest scaleway:flycast-builds/${{ matrix.config.destDir }}
         shell: bash
         if: github.repository == 'flyinghead/flycast' && github.event_name == 'push' && matrix.config.destDir != ''
 
